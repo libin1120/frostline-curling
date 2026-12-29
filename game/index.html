@@ -28,7 +28,8 @@
 "use strict";
 /* ============================================================
    Frostline Curling — a complete top-down curling game.
-   You vs. the AI, 3 ends, 4 stones per side per end.
+   You vs. the AI over 3 or 5 ends, 4 stones per side per end,
+   three difficulties, hammer, tiebreak end and synth sound.
    Aim with the mouse, hold to charge power, release to throw,
    then sweep (hold mouse / SPACE) to stretch the slide and
    straighten the curl. All art is drawn with Canvas 2D.
@@ -57,8 +58,14 @@ const TEAMS = [
   { name: "YOU",  handle: "#0e7fd6", handleDark: "#0a5da0", glow: "#7cc7ff" },
   { name: "CPU",  handle: "#e2483d", handleDark: "#b02e25", glow: "#ffb1a8" }
 ];
-const ENDS_TOTAL = 3;
 const STONES_PER_END = 4;
+// Difficulty tunes the CPU's aim error and how eagerly it plays
+// take-outs, guards and freezes. Chosen on the menu.
+const DIFFICULTY = {
+  easy:   { label: "EASY",   angleErr: 0.030, powerErr: 0.085, takeoutFrom: 3, guard: false },
+  normal: { label: "NORMAL", angleErr: 0.016, powerErr: 0.045, takeoutFrom: 2, guard: true },
+  hard:   { label: "HARD",   angleErr: 0.007, powerErr: 0.020, takeoutFrom: 1, guard: true }
+};
 
 // ---------- Physics tuning ----------
 // Friction is a constant deceleration; a full-power throw from
@@ -95,6 +102,12 @@ const S = {
   aiTimer: 0,
   aiPlan: null,
   winner: -1,
+  difficulty: "normal",
+  endsTotal: 3,              // 3 or 5, chosen on the menu
+  tiebreak: false,           // sudden-death extra end when level
+  soundOn: true,
+  particles: [],             // sweep spray / impact chips / confetti
+  trail: [],                 // fading path of the sliding stone
   time: 0,
   mouse: { x: 640, y: 360, down: false },
   shake: 0
@@ -117,22 +130,110 @@ const pebbles = [];
   }
 })();
 
+// Deterministic skate scratches and frost blooms for the sheet.
+const scratches = [], frosts = [];
+(function seedIce() {
+  let seed = 987654;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 130; i++) {
+    const x = SHEET.x0 + rnd() * (SHEET.x1 - SHEET.x0 - 160);
+    const y = SHEET.y0 + 14 + rnd() * (SHEET.y1 - SHEET.y0 - 28);
+    scratches.push({ x, y, len: 40 + rnd() * 150, bend: (rnd() - 0.5) * 22,
+                     a: 0.05 + rnd() * 0.13 });
+  }
+  for (let i = 0; i < 26; i++) {
+    frosts.push({ x: SHEET.x0 + rnd() * (SHEET.x1 - SHEET.x0),
+                  y: SHEET.y0 + rnd() * (SHEET.y1 - SHEET.y0),
+                  r: 34 + rnd() * 90, a: 0.04 + rnd() * 0.07 });
+  }
+})();
+
 function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
 function dist(ax, ay, bx, by) { const dx = bx - ax, dy = by - ay; return Math.sqrt(dx * dx + dy * dy); }
 function say(msg, secs) { S.message = msg; S.messageT = secs || 2.6; }
 
+// ---------- Sound (WebAudio synth, no assets) ----------
+// Stone rumble, collision clack, brush hiss and a scoring chime,
+// all generated. Created lazily on first user gesture; M mutes.
+let audioCtx = null, brushNode = null;
+function ensureAudio() {
+  if (!S.soundOn || typeof window === "undefined") return null;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  if (!audioCtx) audioCtx = new AC();
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  return audioCtx;
+}
+function tone(freq, dur, type, gain, slideTo) {
+  const ac = ensureAudio(); if (!ac) return;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || "sine"; o.frequency.value = freq;
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, ac.currentTime + dur);
+  g.gain.setValueAtTime(gain || 0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur);
+}
+function noiseBurst(dur, filterFreq, gain) {
+  const ac = ensureAudio(); if (!ac) return;
+  const len = Math.floor(ac.sampleRate * dur);
+  const buf = ac.createBuffer(1, len, ac.sampleRate);
+  const data = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = ac.createBufferSource(); src.buffer = buf;
+  const f = ac.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = filterFreq;
+  const g = ac.createGain(); g.gain.value = gain;
+  src.connect(f); f.connect(g); g.connect(ac.destination);
+  src.start();
+}
+const sfx = {
+  click() { tone(660, 0.06, "triangle", 0.05); },
+  throwStone() { noiseBurst(0.5, 320, 0.10); tone(90, 0.45, "sine", 0.05, 55); },
+  clack(strength) {
+    tone(1900 + strength * 900, 0.07, "square", 0.03 + strength * 0.05);
+    noiseBurst(0.06, 2600, 0.05 + strength * 0.08);
+  },
+  score(good) {
+    if (!ensureAudio() || typeof setTimeout === "undefined") return;
+    const notes = good ? [523, 659, 784] : [392, 330, 262];
+    notes.forEach((n, i) => setTimeout(() => tone(n, 0.22, "triangle", 0.07), i * 110));
+  },
+  brush(on) {
+    const ac = ensureAudio(); if (!ac) return;
+    if (on && !brushNode) {
+      const len = ac.sampleRate;
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+      const src = ac.createBufferSource(); src.buffer = buf; src.loop = true;
+      const f = ac.createBiquadFilter(); f.type = "highpass"; f.frequency.value = 2400;
+      const g = ac.createGain(); g.gain.value = 0.035;
+      src.connect(f); f.connect(g); g.connect(ac.destination);
+      src.start(); brushNode = { src, g };
+    } else if (!on && brushNode) {
+      try { brushNode.src.stop(); } catch (e) { /* already stopped */ }
+      brushNode = null;
+    }
+  }
+};
+
 // ---------- Match flow ----------
 function newMatch() {
   S.end = 1; S.score = [0, 0]; S.endScores = [];
-  S.firstThrower = 0; S.winner = -1;
+  S.firstThrower = 0; S.winner = -1; S.tiebreak = false;
+  S.particles = []; S.trail = [];
   startEnd();
 }
+// The hammer is the last stone of the end: it belongs to the
+// team that did not throw first.
+function hammerTeam() { return 1 - S.firstThrower; }
 function startEnd() {
   S.stones = []; S.thrown = [0, 0];
   S.turn = S.firstThrower;
   S.power = 0; S.spin = 1; S.sweeping = false;
   beginTurn();
-  say("End " + S.end + " of " + ENDS_TOTAL + " — " +
+  say((S.tiebreak ? "Tiebreak end — winner takes the match! "
+       : "End " + S.end + " of " + S.endsTotal + " — ") +
       (S.turn === 0 ? "your stone. Aim with the mouse." : "CPU throws first."), 3);
 }
 function stonesLeft(team) { return STONES_PER_END - S.thrown[team]; }
@@ -164,7 +265,8 @@ function throwStone(team, angle, power, spin) {
   S.stones.push(stone);
   S.thrown[team]++;
   S.phase = "slide";
-  S.sweeping = false; S.sweepHeat = 0;
+  S.sweeping = false; S.sweepHeat = 0; S.trail = [];
+  sfx.throwStone();
   return stone;
 }
 
@@ -235,6 +337,8 @@ function collide(dt) {
         b.vx += impulse * nx; b.vy += impulse * ny;
         a.moving = b.moving = true;
         if (Math.abs(rel) > 90) S.shake = Math.min(4, Math.abs(rel) / 60);
+        sfx.clack(clamp(Math.abs(rel) / 260, 0.1, 1));
+        spawnChips((a.x + b.x) / 2, (a.y + b.y) / 2, Math.abs(rel));
         say(Math.abs(rel) > 130 ? "Big take-out!" : "Contact!", 1.2);
       }
     }
@@ -277,14 +381,23 @@ function finishEnd() {
   S.score[0] += pts[0]; S.score[1] += pts[1];
   S.endScores.push(pts);
   S.lastResult = res;
-  if (S.end >= ENDS_TOTAL) {
+  if (S.end >= S.endsTotal && !S.tiebreak && S.score[0] === S.score[1]) {
+    // Level after the last end: one sudden-death tiebreak end.
+    S.phase = "endScore"; S.tiebreakPending = true;
+  } else if (S.end >= S.endsTotal) {
     S.phase = "matchEnd";
-    S.winner = S.score[0] === S.score[1] ? -1 : (S.score[0] > S.score[1] ? 0 : 1);
+    S.winner = S.score[0] > S.score[1] ? 0 : 1;
+    sfx.score(S.winner === 0);
+    if (S.winner === 0) spawnConfetti();
   } else {
     S.phase = "endScore";
   }
 }
 function advanceAfterEnd() {
+  if (S.tiebreakPending) {
+    S.tiebreakPending = false; S.tiebreak = true;
+    S.endsTotal = S.end + 1;   // exactly one more end
+  }
   // The team that scored throws first next end (hammer flips to
   // the other side); a blank end keeps the same order.
   const pts = S.endScores[S.endScores.length - 1];
@@ -321,15 +434,21 @@ function planAiShot() {
   const myBest = mine.slice().sort((a, b) => dHouse(a) - dHouse(b))[0];
   const stonesThrown = S.thrown[0] + S.thrown[1];
   let plan, label;
+  const diff = DIFFICULTY[S.difficulty];
   if (yourBest && dHouse(yourBest) <= SHEET.houseR &&
-      (!myBest || dHouse(yourBest) < dHouse(myBest)) && stonesThrown >= 2) {
+      (!myBest || dHouse(yourBest) < dHouse(myBest)) && stonesThrown >= diff.takeoutFrom) {
     // Take-out weight: hit it full and drive through.
     plan = aimAt(yourBest.x, yourBest.y, 95);
     label = "CPU goes for the take-out…";
-  } else if (myBest && dHouse(myBest) < 46 && stonesLeft(1) <= 2) {
+  } else if (diff.guard && myBest && dHouse(myBest) < 46 && stonesLeft(1) <= 2) {
     // Guard the shot stone.
     plan = aimAt(SHEET.teeX - 215, SHEET.cy + (myBest.y > SHEET.cy ? 26 : -26), 0);
     label = "CPU puts up a guard…";
+  } else if (S.difficulty === "hard" && yourBest && dHouse(yourBest) < 70 &&
+             myBest && dHouse(myBest) < dHouse(yourBest)) {
+    // Freeze: draw in tight against your stone to protect shot.
+    plan = aimAt(yourBest.x - 34, yourBest.y + (yourBest.y > SHEET.cy ? -16 : 16), 0);
+    label = "CPU freezes onto your stone…";
   } else {
     // Draw toward the button, offset to one side of centre.
     const side = (S.thrown[1] % 2 === 0) ? -1 : 1;
@@ -337,11 +456,81 @@ function planAiShot() {
     label = "CPU draws to the house…";
   }
   // Human-ish error so the CPU is beatable.
-  plan.angle += (Math.random() - 0.5) * 0.016;
-  plan.power = clamp(plan.power + (Math.random() - 0.5) * 0.045, 0.03, 1);
+  plan.angle += (Math.random() - 0.5) * 2 * diff.angleErr;
+  plan.power = clamp(plan.power + (Math.random() - 0.5) * 2 * diff.powerErr, 0.03, 1);
   plan.spin = plan.angle > 0 ? -1 : 1;
   plan.label = label;
   return plan;
+}
+
+// ---------- Particles ----------
+// Sweep spray, impact ice chips and victory confetti. Purely
+// cosmetic; capped so a long match cannot grow the list.
+function spawnChips(x, y, strength) {
+  const n = Math.min(14, 4 + Math.floor(strength / 22));
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = 30 + Math.random() * 90;
+    S.particles.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 26,
+      life: 0.55, max: 0.55, r: 1.4 + Math.random() * 2.2,
+      color: "rgba(230,246,255,", grav: 190, confetti: false });
+  }
+}
+function spawnSpray(x, y, heat) {
+  for (let i = 0; i < 3; i++) {
+    S.particles.push({ x: x + (Math.random() - 0.5) * 26,
+      y: y + (Math.random() - 0.5) * 44,
+      vx: 40 + Math.random() * 70, vy: (Math.random() - 0.5) * 60,
+      life: 0.4, max: 0.4, r: 1.2 + Math.random() * 2.4,
+      color: heat > 0.5 ? "rgba(255,205,130," : "rgba(225,244,255,",
+      grav: 60, confetti: false });
+  }
+}
+function spawnConfetti() {
+  const cols = ["rgba(14,127,214,", "rgba(55,201,120,", "rgba(255,197,61,",
+                "rgba(226,72,61,", "rgba(143,208,255,"];
+  for (let i = 0; i < 130; i++) {
+    S.particles.push({ x: 300 + Math.random() * 680, y: 90 + Math.random() * 160,
+      vx: (Math.random() - 0.5) * 70, vy: 30 + Math.random() * 90,
+      life: 2.6 + Math.random(), max: 3.4, r: 2.6 + Math.random() * 3,
+      color: cols[i % cols.length], grav: 34, confetti: true,
+      rot: Math.random() * Math.PI });
+  }
+}
+function stepParticles(dt) {
+  for (const q of S.particles) {
+    q.life -= dt; q.vy += q.grav * dt;
+    q.x += q.vx * dt; q.y += q.vy * dt;
+    if (q.confetti) { q.x += Math.sin(S.time * 5 + q.rot * 7) * 26 * dt; q.rot += dt * 4; }
+  }
+  S.particles = S.particles.filter(q => q.life > 0).slice(-420);
+}
+
+// ---------- Tactical shot call ----------
+// Reads the house for the player: who sits shot, and the
+// textbook reply (take-out, guard, freeze or draw) with the
+// power that shot wants. Shown as a hint + marker on the meter.
+function shotCall() {
+  const mine = S.stones.filter(st => !st.out && st.team === 0);
+  const theirs = S.stones.filter(st => !st.out && st.team === 1);
+  const dH = st => dist(st.x, st.y, SHEET.teeX, SHEET.cy);
+  const myBest = mine.slice().sort((a, b) => dH(a) - dH(b))[0];
+  const theirBest = theirs.slice().sort((a, b) => dH(a) - dH(b))[0];
+  const thrown = S.thrown[0] + S.thrown[1];
+  if (!theirBest || dH(theirBest) > SHEET.houseR + SHEET.stoneR) {
+    if (myBest && dH(myBest) < 50 && stonesLeft(0) <= 2)
+      return { label: "You sit shot — guard it", power: aimAt(SHEET.teeX - 215, SHEET.cy, 0).power };
+    return { label: "House is open — draw to the button",
+             power: aimAt(SHEET.teeX - 6, SHEET.cy, 6).power };
+  }
+  if (!myBest || dH(theirBest) < dH(myBest)) {
+    if (thrown >= 2)
+      return { label: "CPU sits shot — take it out",
+               power: aimAt(theirBest.x, theirBest.y, 95).power };
+    return { label: "CPU sits shot — draw inside it",
+             power: aimAt(SHEET.teeX - 6, SHEET.cy, 6).power };
+  }
+  return { label: "You sit shot — add a counter",
+           power: aimAt(SHEET.teeX + 34, SHEET.cy + 30, 6).power };
 }
 
 // ---------- Input ----------
@@ -353,7 +542,13 @@ function canvasPos(evt) {
   };
 }
 const BUTTONS = [
-  { id: "start",   x: 490, y: 470, w: 300, h: 62, label: "START MATCH", phases: ["menu"] },
+  { id: "diffEasy",   x: 420, y: 438, w: 136, h: 42, label: "EASY", phases: ["menu"] },
+  { id: "diffNormal", x: 572, y: 438, w: 136, h: 42, label: "NORMAL", phases: ["menu"] },
+  { id: "diffHard",   x: 724, y: 438, w: 136, h: 42, label: "HARD", phases: ["menu"] },
+  { id: "ends3", x: 492, y: 502, w: 140, h: 40, label: "3 ENDS", phases: ["menu"] },
+  { id: "ends5", x: 648, y: 502, w: 140, h: 40, label: "5 ENDS", phases: ["menu"] },
+  { id: "start",   x: 490, y: 554, w: 300, h: 54, label: "START MATCH", phases: ["menu"] },
+  { id: "sound",   x: 966, y: 636, w: 118, h: 46, label: "SOUND", phases: ["menu", "aim", "charge", "slide", "aiAim", "endScore", "matchEnd"] },
   { id: "again",   x: 490, y: 500, w: 300, h: 62, label: "PLAY AGAIN", phases: ["matchEnd"] },
   { id: "nextEnd", x: 490, y: 500, w: 300, h: 62, label: "NEXT END", phases: ["endScore"] },
   { id: "spinL",   x: 70,  y: 636, w: 150, h: 46, label: "◀ CURL LEFT", phases: ["aim", "charge"] },
@@ -378,6 +573,11 @@ canvas.addEventListener("mousedown", e => {
   if (S.phase === "aim" && S.turn === 0) {
     S.phase = "charge"; S.power = 0; S.powerDir = 1;
   } else if (S.phase === "slide") {
+    const live = S.stones[S.stones.length - 1];
+    if (live && live.team === 1 && S.difficulty !== "easy" &&
+        live.moving && live.vx > 40 && live.vx < 150 && live.x < SHEET.hogX + 120) {
+      S.sweeping = true;   // CPU sweepers rescue a light draw
+    } else if (live && live.team === 1) S.sweeping = false;
     S.sweeping = true;
   }
 });
@@ -395,6 +595,7 @@ window.addEventListener("keydown", e => {
     if (S.phase === "slide") S.sweeping = true;
     else if (S.phase === "aim" && S.turn === 0) { S.phase = "charge"; S.power = 0; S.powerDir = 1; }
   }
+  if (e.code === "KeyM") { S.soundOn = !S.soundOn; if (!S.soundOn) sfx.brush(false); }
   if (e.code === "KeyA" || e.code === "ArrowLeft") S.spin = -1;
   if (e.code === "KeyD" || e.code === "ArrowRight") S.spin = 1;
   if (e.code === "Enter") {
@@ -409,7 +610,14 @@ window.addEventListener("keyup", e => {
   }
 });
 function pressButton(id) {
-  if (id === "start" || id === "again" || id === "restart") newMatch();
+  ensureAudio(); sfx.click();
+  if (id === "diffEasy") S.difficulty = "easy";
+  else if (id === "diffNormal") S.difficulty = "normal";
+  else if (id === "diffHard") S.difficulty = "hard";
+  else if (id === "ends3") S.endsTotal = 3;
+  else if (id === "ends5") S.endsTotal = 5;
+  else if (id === "sound") { S.soundOn = !S.soundOn; if (!S.soundOn) sfx.brush(false); }
+  else if (id === "start" || id === "again" || id === "restart") newMatch();
   else if (id === "nextEnd") advanceAfterEnd();
   else if (id === "spinL") S.spin = -1;
   else if (id === "spinR") S.spin = 1;
@@ -422,6 +630,18 @@ function update(dt) {
   if (S.shake > 0) S.shake = Math.max(0, S.shake - dt * 14);
   S.sweepHeat = clamp(S.sweepHeat + (S.sweeping ? dt * 2.4 : -dt * 1.6), 0, 1);
   for (const st of S.stones) if (st.out && st.fade > 0) st.fade = Math.max(0, st.fade - dt * 0.8);
+  stepParticles(dt);
+  sfx.brush(S.sweeping && S.phase === "slide");
+  if (S.phase === "slide") {
+    const live = S.stones[S.stones.length - 1];
+    if (live && live.moving) {
+      S.trail.push({ x: live.x, y: live.y, a: 0.5 });
+      if (S.trail.length > 46) S.trail.shift();
+      if (S.sweeping) spawnSpray(live.x + 30, live.y, S.sweepHeat);
+    }
+  }
+  for (const t of S.trail) t.a -= dt * 0.55;
+  S.trail = S.trail.filter(t => t.a > 0);
 
   if (S.phase === "charge") {
     S.power += S.powerDir * dt * 0.85;
@@ -435,6 +655,11 @@ function update(dt) {
       S.aiPlan = null;
     }
   } else if (S.phase === "slide") {
+    const live = S.stones[S.stones.length - 1];
+    if (live && live.team === 1 && S.difficulty !== "easy" &&
+        live.moving && live.vx > 40 && live.vx < 150 && live.x < SHEET.hogX + 120) {
+      S.sweeping = true;   // CPU sweepers rescue a light draw
+    } else if (live && live.team === 1) S.sweeping = false;
     // Sub-step so fast stones cannot tunnel through each other.
     const steps = 4;
     let moving = true;
@@ -478,8 +703,21 @@ function drawArena() {
   // Distant boards with a light strip.
   ctx.fillStyle = "#1a3355"; ctx.fillRect(0, 96, W, 10);
   ctx.fillStyle = "#2b5a8f"; ctx.fillRect(0, 96, W, 3);
+  // Crowd speckle in the dark stands, top and bottom.
+  let cseed = 424242;
+  const crnd = () => (cseed = (cseed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const crowdCols = ["rgba(160,200,235,", "rgba(235,200,160,", "rgba(200,170,220,", "rgba(170,225,200,"];
+  for (let i = 0; i < 420; i++) {
+    const top = i % 2 === 0;
+    ctx.fillStyle = crowdCols[i % 4] + (0.10 + crnd() * 0.22).toFixed(3) + ")";
+    circle(crnd() * W, top ? 86 + crnd() * 8 : 626 + crnd() * 8, 1.6 + crnd() * 1.6);
+    ctx.fill();
+  }
   ctx.fillStyle = "#1a3355"; ctx.fillRect(0, 614, W, 10);
   ctx.fillStyle = "#2b5a8f"; ctx.fillRect(0, 621, W, 3);
+  // Painted board lettering along both sides.
+  text("F R O S T L I N E   ·   C U R L I N G   C L U B", 640, 101, 11,
+       "rgba(170,215,250,0.55)", "center", 800);
 }
 
 function drawSheet() {
@@ -496,6 +734,30 @@ function drawSheet() {
     ctx.fillStyle = "rgba(255,255,255," + p.a.toFixed(3) + ")";
     circle(p.x, p.y, p.r); ctx.fill();
   }
+  // Frost blooms: soft white radial patches.
+  for (const f of frosts) {
+    const fg = ctx.createRadialGradient(f.x, f.y, 2, f.x, f.y, f.r);
+    fg.addColorStop(0, "rgba(255,255,255," + f.a.toFixed(3) + ")");
+    fg.addColorStop(1, "rgba(255,255,255,0)");
+    circle(f.x, f.y, f.r); ctx.fillStyle = fg; ctx.fill();
+  }
+  // Skate scratches: thin curved scores in the ice.
+  ctx.lineWidth = 1.1;
+  for (const sc of scratches) {
+    ctx.strokeStyle = "rgba(255,255,255," + sc.a.toFixed(3) + ")";
+    ctx.beginPath(); ctx.moveTo(sc.x, sc.y);
+    ctx.lineTo(sc.x + sc.len * 0.5, sc.y + sc.bend);
+    ctx.lineTo(sc.x + sc.len, sc.y + sc.bend * 0.4);
+    ctx.stroke();
+  }
+  // Diagonal gloss sweep, like arena lights on polished ice.
+  const gloss = ctx.createLinearGradient(s.x0, s.y0, s.x1, s.y1);
+  gloss.addColorStop(0, "rgba(255,255,255,0.16)");
+  gloss.addColorStop(0.32, "rgba(255,255,255,0)");
+  gloss.addColorStop(0.58, "rgba(255,255,255,0.10)");
+  gloss.addColorStop(0.8, "rgba(255,255,255,0)");
+  rr(s.x0 - 14, s.y0 - 12, (s.x1 - s.x0) + 28, (s.y1 - s.y0) + 24, 18);
+  ctx.fillStyle = gloss; ctx.fill();
   // Long sheen streaks.
   ctx.fillStyle = "rgba(255,255,255,0.10)";
   ctx.fillRect(s.x0, s.y0 + 66, s.x1 - s.x0, 26);
@@ -522,6 +784,9 @@ function drawSheet() {
     circle(s.teeX, s.cy, r); ctx.fillStyle = col; ctx.fill();
     ctx.strokeStyle = "rgba(30,70,110,0.35)"; ctx.lineWidth = 1.5; ctx.stroke();
   }
+  // Gloss crescent over the house.
+  ctx.beginPath(); ctx.arc(s.teeX, s.cy, s.houseR - 6, Math.PI * 1.05, Math.PI * 1.62);
+  ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.lineWidth = 7; ctx.stroke();
   circle(s.teeX, s.cy, 3.5); ctx.fillStyle = "#274b6b"; ctx.fill();
 
   // Lines: centre, tee, hog, back.
@@ -554,6 +819,22 @@ function drawStone(st) {
   g.addColorStop(0, "#fdfefe"); g.addColorStop(0.55, "#cfd9de"); g.addColorStop(1, "#8fa3ad");
   circle(st.x, st.y, R); ctx.fillStyle = g; ctx.fill();
   ctx.strokeStyle = "rgba(60,85,100,0.65)"; ctx.lineWidth = 1.6; ctx.stroke();
+  // Granite speckle, fixed to the stone so rotation reads.
+  ctx.save(); ctx.translate(st.x, st.y); ctx.rotate(st.rot);
+  let gseed = (st.id || 1) * 7919;
+  const grnd = () => (gseed = (gseed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let i = 0; i < 26; i++) {
+    const ga = grnd() * Math.PI * 2, gr = R * (0.35 + grnd() * 0.6);
+    ctx.fillStyle = grnd() > 0.5 ? "rgba(90,110,125,0.35)" : "rgba(255,255,255,0.5)";
+    circle(Math.cos(ga) * gr, Math.sin(ga) * gr, 0.9 + grnd() * 1.3); ctx.fill();
+  }
+  // Rotation tick on the rim.
+  ctx.fillStyle = team.handleDark;
+  circle(R * 0.86, 0, 3); ctx.fill();
+  ctx.restore();
+  // Top gloss crescent.
+  ctx.beginPath(); ctx.arc(st.x, st.y, R * 0.82, Math.PI * 1.08, Math.PI * 1.55);
+  ctx.strokeStyle = "rgba(255,255,255,0.75)"; ctx.lineWidth = 3.4; ctx.stroke();
   // Striking band.
   circle(st.x, st.y, R * 0.78);
   ctx.strokeStyle = "rgba(110,135,150,0.55)"; ctx.lineWidth = 3; ctx.stroke();
@@ -598,7 +879,40 @@ function drawAimGuide() {
       circle(x, y, 4.5 * fade + 1.5); ctx.fill();
     }
     if (x > SHEET.x1 || y < SHEET.y0 || y > SHEET.y1) break;
+    // First predicted contact with a resting stone.
+    const hit = S.stones.find(st => !st.out && !st.moving &&
+      dist(st.x, st.y, x, y) < SHEET.stoneR * 2);
+    if (hit) {
+      ctx.strokeStyle = "rgba(226,72,61,0.9)"; ctx.lineWidth = 2.6;
+      circle(hit.x, hit.y, SHEET.stoneR + 6); ctx.stroke();
+      text("CONTACT", hit.x, hit.y + SHEET.stoneR + 20, 13, "#c93a30", "center", 800);
+      break;
+    }
   }
+  // Predicted resting spot: ghost ring where the stone stops.
+  ctx.strokeStyle = "rgba(20,90,150,0.75)"; ctx.lineWidth = 2.2;
+  ctx.setLineDash([6, 5]);
+  circle(x, y, SHEET.stoneR); ctx.stroke();
+  ctx.setLineDash([]);
+  circle(x, y, 3); ctx.fillStyle = "rgba(20,90,150,0.8)"; ctx.fill();
+  // Thrower crouched at the hack, team colours, arm to the stone.
+  const tx = SHEET.hackX - 40, ty = SHEET.cy + 8;
+  ctx.fillStyle = "rgba(25,55,85,0.25)";
+  ctx.beginPath(); ctx.ellipse(tx + 6, ty + 20, 30, 8, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.save(); ctx.translate(tx, ty); ctx.rotate(0.28);
+  ctx.beginPath(); ctx.ellipse(0, 0, 30, 14, 0, 0, Math.PI * 2);
+  ctx.fillStyle = TEAMS[S.turn].handle; ctx.fill();
+  ctx.strokeStyle = "rgba(20,40,60,0.5)"; ctx.lineWidth = 1.5; ctx.stroke();
+  ctx.beginPath(); ctx.ellipse(-8, -4, 18, 7, 0, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(255,255,255,0.35)"; ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = TEAMS[S.turn].handleDark; ctx.lineWidth = 7;
+  ctx.beginPath(); ctx.moveTo(tx + 22, ty - 2);
+  ctx.lineTo(SHEET.hackX - 14, SHEET.cy - 4); ctx.stroke();
+  circle(tx + 26, ty - 16, 10); ctx.fillStyle = "#f2c9a4"; ctx.fill();
+  ctx.strokeStyle = "rgba(120,80,50,0.5)"; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.beginPath(); ctx.arc(tx + 26, ty - 18, 10, Math.PI, Math.PI * 2);
+  ctx.fillStyle = TEAMS[S.turn].handleDark; ctx.fill();
   // Ghost stone at the hack.
   drawStone({ x: SHEET.hackX, y: SHEET.cy, team: S.turn, rot: 0, fade: 0.92 });
 }
@@ -626,7 +940,7 @@ function drawSweepers() {
     // Sweeper figure: elongated torso leaning into the brush,
     // head with a team cap, offset per side so they read as two
     // people skating alongside the stone.
-    const px = bx + 58, py = by - side * 46;
+    const px = bx + 62, py = by - side * 14;
     ctx.fillStyle = "rgba(25,55,85,0.25)";
     ctx.beginPath(); ctx.ellipse(px, py + 18, 20, 7, 0, 0, Math.PI * 2); ctx.fill();
     ctx.save();
@@ -654,7 +968,8 @@ function drawScoreboard() {
   ctx.fillStyle = "rgba(10,26,45,0.88)"; ctx.fill();
   ctx.strokeStyle = "rgba(120,190,240,0.45)"; ctx.lineWidth = 1.6; ctx.stroke();
   text("FROSTLINE CURLING", 94, 50, 20, "#eaf6ff", "left", 800);
-  text("END " + Math.min(S.end, ENDS_TOTAL) + " / " + ENDS_TOTAL, 640, 38, 16, "#9fd2f5", "center", 700);
+  text(S.tiebreak ? "TIEBREAK END" : "END " + Math.min(S.end, S.endsTotal) + " / " + S.endsTotal,
+       640, 38, 16, "#9fd2f5", "center", 700);
   text(S.score[0] + "  —  " + S.score[1], 640, 64, 26, "#ffffff", "center", 800);
   for (let t = 0; t < 2; t++) {
     const baseX = t === 0 ? 478 : 766;
@@ -667,7 +982,21 @@ function drawScoreboard() {
       ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.lineWidth = 1.2; ctx.stroke();
     }
   }
-  const turnLabel = S.phase === "menu" ? "3 ends · 4 stones each"
+  // Hammer badge beside the team throwing last this end.
+  if (S.phase !== "menu" && S.phase !== "matchEnd") {
+    const hx = hammerTeam() === 0 ? 478 : 766;
+    text("— HAMMER —", hx, 77, 11, "#ffc53d", "center", 800);
+  }
+  // Per-end history chips under the title.
+  S.endScores.forEach((pts, i) => {
+    const cx = 94 + i * 52;
+    rr(cx, 62, 44, 16, 8);
+    ctx.fillStyle = pts[0] > 0 ? "rgba(14,127,214,0.55)"
+      : pts[1] > 0 ? "rgba(226,72,61,0.55)" : "rgba(255,255,255,0.14)";
+    ctx.fill();
+    text("E" + (i + 1) + " " + pts[0] + "-" + pts[1], cx + 22, 71, 11, "#ffffff", "center", 700);
+  });
+  const turnLabel = S.phase === "menu" ? DIFFICULTY[S.difficulty].label + " · " + S.endsTotal + " ends"
     : S.phase === "matchEnd" ? "Match complete"
     : S.phase === "endScore" ? "End " + S.end + " scored"
     : (S.turn === 0 ? "Your throw" : "CPU throw");
@@ -689,15 +1018,29 @@ function drawBottomBar() {
     pg.addColorStop(0, "#37c978"); pg.addColorStop(0.6, "#ffc53d"); pg.addColorStop(1, "#e2483d");
     rr(mx, 656, pw, 18, 9); ctx.fillStyle = pg; ctx.fill();
   }
-  // Weight markers: draw weight vs take-out weight.
+  // Weight zones: guard / draw / take-out, with % ticks.
+  const zones = [[0.30, "guard"], [0.52, "draw"], [0.86, "take-out"]];
   ctx.fillStyle = "rgba(255,255,255,0.75)";
-  ctx.fillRect(mx + mw * 0.52, 652, 2, 26);
-  ctx.fillRect(mx + mw * 0.86, 652, 2, 26);
-  text("draw", mx + mw * 0.52, 646, 12, "#cfeaff", "center", 600);
-  text("take-out", mx + mw * 0.86, 646, 12, "#cfeaff", "center", 600);
+  for (const [f, label] of zones) {
+    ctx.fillRect(mx + mw * f, 652, 2, 26);
+    text(label, mx + mw * f, 646, 12, "#cfeaff", "center", 600);
+  }
+  for (let i = 0; i <= 4; i++)
+    text(String(i * 25), mx + mw * i / 4, 686, 10, "rgba(180,215,245,0.8)", "center", 600);
+  if (S.phase === "charge")
+    text(Math.round(S.power * 100) + "%", mx + mw + 34, 665, 16, "#ffffff", "left", 800);
+  // Suggested power for the called shot: gold diamond.
+  if ((S.phase === "aim" || S.phase === "charge") && S.turn === 0) {
+    const sx = mx + mw * clamp(shotCall().power, 0, 1);
+    ctx.save(); ctx.translate(sx, 665); ctx.rotate(Math.PI / 4);
+    ctx.fillStyle = "#ffc53d"; ctx.fillRect(-6, -6, 12, 12);
+    ctx.strokeStyle = "#8a5d00"; ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.rect(-6, -6, 12, 12); ctx.stroke();
+    ctx.restore();
+  }
 
-  const hint = S.phase === "aim" ? "Move mouse to aim · hold to charge · A/D sets curl"
-    : S.phase === "charge" ? "Release to throw!"
+  const hint = S.phase === "aim" ? shotCall().label + " · hold to charge"
+    : S.phase === "charge" ? "Release at the gold marker!"
     : S.phase === "slide" ? (S.turn === 0 ? "Hold mouse / SPACE to sweep!" : "CPU stone sliding…")
     : S.phase === "aiAim" ? "CPU is reading the house…"
     : "";
@@ -714,7 +1057,13 @@ function drawButtons() {
     if (b.phases.indexOf(S.phase) < 0) continue;
     const hover = S.mouse.x >= b.x && S.mouse.x <= b.x + b.w &&
                   S.mouse.y >= b.y && S.mouse.y <= b.y + b.h;
-    const active = (b.id === "spinL" && S.spin === -1) || (b.id === "spinR" && S.spin === 1);
+    const active = (b.id === "spinL" && S.spin === -1) || (b.id === "spinR" && S.spin === 1) ||
+      (b.id === "diffEasy" && S.difficulty === "easy") ||
+      (b.id === "diffNormal" && S.difficulty === "normal") ||
+      (b.id === "diffHard" && S.difficulty === "hard") ||
+      (b.id === "ends3" && S.endsTotal === 3) ||
+      (b.id === "ends5" && S.endsTotal === 5) ||
+      (b.id === "sound" && S.soundOn);
     rr(b.x, b.y, b.w, b.h, 12);
     const g = ctx.createLinearGradient(0, b.y, 0, b.y + b.h);
     if (active) { g.addColorStop(0, "#2f9be8"); g.addColorStop(1, "#1668ad"); }
@@ -723,7 +1072,8 @@ function drawButtons() {
     ctx.fillStyle = g; ctx.fill();
     ctx.strokeStyle = active ? "#a8dcff" : "rgba(140,200,245,0.55)";
     ctx.lineWidth = active ? 2.4 : 1.5; ctx.stroke();
-    text(b.label, b.x + b.w / 2, b.y + b.h / 2 + 1, b.h > 50 ? 22 : 15,
+    text(b.id === "sound" ? (S.soundOn ? "SOUND ON" : "SOUND OFF") : b.label,
+         b.x + b.w / 2, b.y + b.h / 2 + 1, b.h > 50 ? 22 : 15,
          "#ffffff", "center", 800);
   }
 }
@@ -742,18 +1092,22 @@ function drawMessage() {
 
 function drawMenu() {
   ctx.fillStyle = "rgba(6,16,30,0.45)"; ctx.fillRect(0, 0, W, H);
-  rr(340, 150, 600, 400, 22);
-  const g = ctx.createLinearGradient(0, 150, 0, 550);
+  rr(340, 118, 600, 512, 22);
+  const g = ctx.createLinearGradient(0, 118, 0, 630);
   g.addColorStop(0, "rgba(16,42,70,0.96)"); g.addColorStop(1, "rgba(9,26,46,0.96)");
   ctx.fillStyle = g; ctx.fill();
   ctx.strokeStyle = "rgba(140,200,245,0.65)"; ctx.lineWidth = 2; ctx.stroke();
   // Little stone emblem.
-  drawStone({ x: 640, y: 212, team: 0, rot: -0.4, fade: 1 });
-  text("FROSTLINE", 640, 272, 54, "#ffffff", "center", 800);
-  text("C U R L I N G", 640, 316, 30, "#8fd0ff", "center", 700);
-  text("You vs. the CPU · 3 ends · 4 stones each", 640, 356, 18, "#cfeaff", "center", 600);
-  text("Aim with the mouse, hold to charge, release to throw.", 640, 392, 16, "#a9cbe4", "center", 500);
-  text("Sweep to stretch the slide. Closest to the button scores.", 640, 418, 16, "#a9cbe4", "center", 500);
+  drawStone({ x: 640, y: 178, team: 0, rot: -0.4, fade: 1 });
+  drawStone({ x: 566, y: 186, team: 1, rot: 0.7, fade: 1 });
+  drawStone({ x: 714, y: 186, team: 0, rot: 1.9, fade: 1 });
+  text("FROSTLINE", 640, 248, 54, "#ffffff", "center", 800);
+  text("C U R L I N G", 640, 292, 30, "#8fd0ff", "center", 700);
+  text("You vs. the CPU · 4 stones each end · hammer alternates", 640, 328, 17, "#cfeaff", "center", 600);
+  text("Aim, hold to charge, release — then sweep to stretch it.", 640, 358, 16, "#a9cbe4", "center", 500);
+  text("Closest to the button scores. Level match? Tiebreak end.", 640, 382, 16, "#a9cbe4", "center", 500);
+  text("DIFFICULTY", 640, 420, 14, "#9fd2f5", "center", 800);
+  text("MATCH LENGTH", 640, 490, 14, "#9fd2f5", "center", 800);
 }
 
 function drawEndPanel() {
@@ -772,20 +1126,22 @@ function drawEndPanel() {
     const line = pts[0] > 0 ? "You score " + pts[0] + "!"
       : pts[1] > 0 ? "CPU scores " + pts[1] + "."
       : "Blank end — no score.";
-    text("END " + S.end + " COMPLETE", 640, 230, 34, "#ffffff", "center", 800);
+    text(S.tiebreakPending ? "LEVEL — TIEBREAK NEXT" : "END " + S.end + " COMPLETE",
+         640, 230, 32, "#ffffff", "center", 800);
     text(line, 640, 278, 22, "#cfeaff", "center", 700);
   }
   // End-by-end table.
   text("END", 520, 324, 15, "#9fd2f5", "center", 700);
   text("YOU", 640, 324, 15, TEAMS[0].glow, "center", 700);
   text("CPU", 760, 324, 15, TEAMS[1].glow, "center", 700);
+  const rowH = S.endScores.length > 3 ? 26 : 32;
   S.endScores.forEach((pts, i) => {
-    const y = 354 + i * 32;
+    const y = 350 + i * rowH;
     text(String(i + 1), 520, y, 18, "#eaf6ff", "center", 600);
     text(String(pts[0]), 640, y, 18, "#ffffff", "center", 700);
     text(String(pts[1]), 760, y, 18, "#ffffff", "center", 700);
   });
-  const ty = 354 + S.endScores.length * 32 + 8;
+  const ty = 350 + S.endScores.length * rowH + 8;
   ctx.strokeStyle = "rgba(140,200,245,0.5)"; ctx.lineWidth = 1.5;
   ctx.beginPath(); ctx.moveTo(470, ty - 16); ctx.lineTo(810, ty - 16); ctx.stroke();
   text("TOTAL", 520, ty + 8, 16, "#9fd2f5", "center", 800);
@@ -801,10 +1157,44 @@ function render() {
   drawArena();
   drawSheet();
   drawAimGuide();
+  // Fading trail behind the sliding stone.
+  for (const t of S.trail) {
+    ctx.fillStyle = "rgba(120,190,240," + (t.a * 0.35).toFixed(3) + ")";
+    circle(t.x, t.y, SHEET.stoneR * 0.72); ctx.fill();
+  }
   // Resting stones first, then the moving one on top.
   const sorted = S.stones.slice().sort((a, b) => (a.moving ? 1 : 0) - (b.moving ? 1 : 0));
   for (const st of sorted) if (st.fade > 0) drawStone(st);
+  // Shot-stone marker: pulsing ring on whoever sits closest.
+  const live = S.stones.filter(st => !st.out && !st.moving &&
+    dist(st.x, st.y, SHEET.teeX, SHEET.cy) <= SHEET.houseR + SHEET.stoneR);
+  if (live.length && S.phase !== "menu") {
+    const shot = live.slice().sort((a, b) =>
+      dist(a.x, a.y, SHEET.teeX, SHEET.cy) - dist(b.x, b.y, SHEET.teeX, SHEET.cy))[0];
+    const pulse = 3 + Math.sin(S.time * 4.5) * 2;
+    ctx.strokeStyle = TEAMS[shot.team].handle; ctx.lineWidth = 3;
+    circle(shot.x, shot.y, SHEET.stoneR + 6 + pulse); ctx.stroke();
+    text("SHOT", shot.x, shot.y - SHEET.stoneR - 20, 13,
+         TEAMS[shot.team].handleDark, "center", 800);
+  }
+  // Counting stones glow on the score panels.
+  if ((S.phase === "endScore" || S.phase === "matchEnd") && S.lastResult) {
+    for (const st of S.lastResult.counting) {
+      ctx.strokeStyle = "rgba(255,197,61,0.95)"; ctx.lineWidth = 3.4;
+      circle(st.x, st.y, SHEET.stoneR + 7); ctx.stroke();
+    }
+  }
   drawSweepers();
+  // Particles over the ice.
+  for (const q of S.particles) {
+    const a = clamp(q.life / q.max, 0, 1);
+    ctx.fillStyle = q.color + (a * 0.9).toFixed(3) + ")";
+    if (q.confetti) {
+      ctx.save(); ctx.translate(q.x, q.y); ctx.rotate(q.rot || 0);
+      ctx.fillRect(-q.r, -q.r * 0.45, q.r * 2, q.r * 0.9);
+      ctx.restore();
+    } else { circle(q.x, q.y, q.r); ctx.fill(); }
+  }
   ctx.restore();
   drawScoreboard();
   drawBottomBar();
@@ -848,6 +1238,8 @@ function applyDemo(name) {
   S.stones = []; S.thrown = [2, 2]; S.end = 2;
   S.score = [2, 1]; S.endScores = [[2, 0], [0, 1]];
   S.message = ""; S.messageT = 0;
+  S.difficulty = "hard"; S.endsTotal = 5; S.tiebreak = false;
+  S.particles = []; S.trail = []; S.time = 3.2;
   if (name === "cover") {
     placeStone(0, SHEET.teeX - 18, SHEET.cy - 22, 0.5);
     placeStone(1, SHEET.teeX + 44, SHEET.cy + 30, -0.8);
@@ -860,23 +1252,28 @@ function applyDemo(name) {
     st.moving = true; st.vx = 210; st.vy = 14; st.spin = 1;
     S.thrown = [3, 2]; S.turn = 0; S.phase = "slide";
     S.sweeping = true; S.sweepHeat = 1;
+    for (let i = 0; i < 26; i++)
+      S.trail.push({ x: 560 - i * 13, y: SHEET.cy - 34 - Math.sin(i * 0.4) * 5, a: 0.5 - i * 0.016 });
+    spawnSpray(596, SHEET.cy - 34, 1); spawnSpray(610, SHEET.cy - 20, 1);
     say("Hold to sweep — stretch it to the house!", 4);
   } else if (name === "house") {
-    placeStone(0, SHEET.teeX - 14, SHEET.cy - 8, 0.4);
-    placeStone(1, SHEET.teeX + 30, SHEET.cy + 26, -1.1);
-    placeStone(1, SHEET.teeX - 86, SHEET.cy - 58, 0.9);
-    placeStone(0, SHEET.teeX - 196, SHEET.cy + 40, 1.6);
+    placeStone(1, SHEET.teeX - 12, SHEET.cy - 6, 0.4);
+    placeStone(0, SHEET.teeX + 34, SHEET.cy + 30, -1.1);
+    placeStone(1, SHEET.teeX - 86, SHEET.cy - 62, 0.9);
+    placeStone(0, SHEET.teeX - 200, SHEET.cy + 84, 1.6);
     placeStone(1, SHEET.teeX + 96, SHEET.cy - 66, 0.2);
     S.thrown = [2, 3]; S.turn = 0; S.phase = "aim";
-    S.aimAngle = 0.028; S.spin = 1;
+    S.aimAngle = -0.004; S.spin = 1;
     say("Your throw — CPU sits shot. Take it out!", 4);
   } else if (name === "score") {
     placeStone(0, SHEET.teeX - 12, SHEET.cy + 6, 0.5);
     placeStone(0, SHEET.teeX + 40, SHEET.cy - 30, -0.7);
     placeStone(1, SHEET.teeX + 82, SHEET.cy + 44, 1.1);
-    S.thrown = [4, 4]; S.end = 3; S.score = [4, 2];
-    S.endScores = [[2, 0], [0, 1], [2, 1]];
+    S.thrown = [4, 4]; S.end = 5; S.score = [5, 3];
+    S.endScores = [[2, 0], [0, 1], [1, 0], [0, 2], [2, 0]];
     S.phase = "matchEnd"; S.winner = 0;
+    S.lastResult = scoreEnd();
+    spawnConfetti();
   }
   render();
 }
@@ -890,7 +1287,8 @@ if (typeof window !== "undefined") {
   window.__frost = { S: S, SHEET: SHEET, PHYS: PHYS, throwStone: throwStone,
     scoreEnd: scoreEnd, newMatch: newMatch, update: update, render: render,
     applyDemo: applyDemo, placeStone: placeStone, planAiShot: planAiShot,
-    advanceAfterEnd: advanceAfterEnd };
+    advanceAfterEnd: advanceAfterEnd, shotCall: shotCall,
+    hammerTeam: hammerTeam, DIFFICULTY: DIFFICULTY };
 }
 </script>
 </body>
