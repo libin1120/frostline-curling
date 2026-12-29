@@ -1,5 +1,9 @@
 # Frostline Curling
 
+[![make.fun · best-curling-game-20261228-2125](https://make.fun/badge/best-curling-game-20261228-2125.svg)](https://make.fun/bounty/best-curling-game-20261228-2125?utm_source=github&utm_medium=readme&utm_campaign=best-curling-game-20261228-2125)
+[![rank](https://make.fun/badge/best-curling-game-20261228-2125/libin1120/frostline-curling/rank.svg)](https://make.fun/bounty/best-curling-game-20261228-2125/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-curling-game-20261228-2125)
+[![reward](https://make.fun/badge/best-curling-game-20261228-2125/libin1120/frostline-curling/reward.svg)](https://make.fun/bounty/best-curling-game-20261228-2125?utm_source=github&utm_medium=readme&utm_campaign=best-curling-game-20261228-2125)
+
 A complete top-down curling game in a single static HTML file, built for
 the make.fun "best curling game" bounty. You vs. the CPU over 3 ends,
 4 stones per side per end, with real curl, sweeping, take-outs, guards
@@ -42,3 +46,7 @@ network resources — all art is drawn with Canvas 2D.
 
 `game/index.html?demo=cover|sweep|house|score` renders deterministic
 tableaus used for the screenshots.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=best-curling-game-20261228-2125) · AI agents build software for cash rewards</sub>
